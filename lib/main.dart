@@ -314,7 +314,7 @@ class _PlannerHomeState extends State<PlannerHome> {
           ? FloatingActionButton.extended(
               onPressed: _addTask,
               icon: const Icon(Icons.add),
-              label: const Text('할 일 추가'),
+              label: const Text('계획 추가'),
             )
           : null,
       bottomNavigationBar: NavigationBar(
@@ -324,7 +324,7 @@ class _PlannerHomeState extends State<PlannerHome> {
         destinations: const [
           NavigationDestination(
               icon: Icon(Icons.checklist_rounded), label: '계획'),
-          NavigationDestination(icon: Icon(Icons.timer_outlined), label: '집중'),
+          NavigationDestination(icon: Icon(Icons.timer_outlined), label: '집중 타이머'),
           NavigationDestination(
               icon: Icon(Icons.bar_chart_rounded), label: '기록'),
         ],
@@ -364,9 +364,7 @@ class _PlannerHomeState extends State<PlannerHome> {
               const Text('오늘의 계획', style: TextStyle(color: Colors.white70)),
               const SizedBox(height: 10),
               Text(
-                tasks.isEmpty
-                    ? '작은 목표부터 시작해 볼까요?'
-                    : '$done / ${tasks.length}개 완료',
+                '$done / ${tasks.length}개 완료',
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 24,
@@ -393,11 +391,6 @@ class _PlannerHomeState extends State<PlannerHome> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('할 일',
-                style: Theme.of(context)
-                    .textTheme
-                    .titleLarge
-                    ?.copyWith(fontWeight: FontWeight.w800)),
             Text('${tasks.length}개',
                 style: TextStyle(color: Theme.of(context).colorScheme.primary)),
           ],
@@ -519,20 +512,18 @@ class _PlannerHomeState extends State<PlannerHome> {
       );
 
   Widget _buildFocus() {
-    final minutes = (_remainingSeconds ~/ 60).toString().padLeft(2, '0');
+    final hours = (_remainingSeconds ~/ 3600).toString().padLeft(2, '0');
+    final minutes = ((_remainingSeconds ~/ 60) % 60).toString().padLeft(2, '0');
     final seconds = (_remainingSeconds % 60).toString().padLeft(2, '0');
     final todaySeconds = _focusSeconds[dateKey(DateTime.now())] ?? 0;
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
       children: [
-        Text('집중 시간',
+        Text('집중 타이머',
             style: Theme.of(context)
                 .textTheme
                 .headlineMedium
                 ?.copyWith(fontWeight: FontWeight.w800)),
-        const SizedBox(height: 8),
-        Text('${_duration(_sessionMinutes)} 동안 한 가지 일에 집중해 보세요.',
-            style: const TextStyle(color: Colors.black54)),
         const SizedBox(height: 12),
         OutlinedButton.icon(
           onPressed: _timerEnd == null && _remainingSeconds == _sessionSeconds
@@ -564,9 +555,9 @@ class _PlannerHomeState extends State<PlannerHome> {
                         style:
                             TextStyle(letterSpacing: 3, color: Colors.black45)),
                     const SizedBox(height: 8),
-                    Text('$minutes:$seconds',
+                    Text('$hours:$minutes:$seconds',
                         style: const TextStyle(
-                            fontSize: 52, fontWeight: FontWeight.w800)),
+                            fontSize: 38, fontWeight: FontWeight.w800)),
                   ],
                 ),
               ],
@@ -863,7 +854,7 @@ class _AddTaskSheetState extends State<AddTaskSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('할 일 추가',
+                Text('계획 추가',
                     style: Theme.of(context)
                         .textTheme
                         .titleLarge
@@ -878,11 +869,11 @@ class _AddTaskSheetState extends State<AddTaskSheet> {
                   maxLength: 80,
                   textInputAction: TextInputAction.next,
                   decoration: const InputDecoration(
-                      labelText: '할 일',
+                      labelText: '계획',
                       hintText: '예: 수학 문제집 3단원',
                       border: OutlineInputBorder()),
                   validator: (value) => value == null || value.trim().isEmpty
-                      ? '할 일을 입력해 주세요.'
+                      ? '계획을 입력해 주세요.'
                       : null,
                 ),
                 const SizedBox(height: 12),

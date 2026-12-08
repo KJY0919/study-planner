@@ -21,7 +21,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('아직 계획이 없어요'), findsOneWidget);
-    await tester.tap(find.text('할 일 추가'));
+    await tester.tap(find.text('계획 추가'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(EditableText).first, '수학 문제집 3단원');
     await tester.tap(find.text('추가하기'));
@@ -30,16 +30,16 @@ void main() {
     expect(find.text('수학 문제집 3단원'), findsOneWidget);
     expect(find.text('0 / 1개 완료'), findsOneWidget);
 
-    await tester.tap(find.text('집중'));
+    await tester.tap(find.text('집중 타이머'));
     await tester.pumpAndSettle();
-    expect(find.text('30:00'), findsOneWidget);
+    expect(find.text('00:30:00'), findsOneWidget);
   });
 
   testWidgets('changes focus duration without a widget error', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const StudyPlannerApp());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('집중'));
+    await tester.tap(find.text('집중 타이머'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('집중 시간 설정'));
     await tester.pumpAndSettle();
@@ -48,15 +48,17 @@ void main() {
     await tester.enterText(fields.last, '15');
     await tester.tap(find.text('설정'));
     await tester.pumpAndSettle();
-    expect(find.text('75:00'), findsOneWidget);
+    expect(find.text('01:15:00'), findsOneWidget);
   });
 
   testWidgets('records focus time when paused before completion',
       (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const StudyPlannerApp());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('집중'));
+    await tester.tap(find.text('집중 타이머'));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('집중 시작'), 200);
     await tester.tap(find.text('집중 시작'));
