@@ -41,7 +41,9 @@ class StudyPlannerApp extends StatelessWidget {
 enum PlannerTab { plan, focus, stats }
 
 class PlannerHome extends StatefulWidget {
-  const PlannerHome({super.key});
+  const PlannerHome({this.now = DateTime.now, super.key});
+
+  final DateTime Function() now;
 
   @override
   State<PlannerHome> createState() => _PlannerHomeState();
@@ -53,8 +55,16 @@ class _PlannerHomeState extends State<PlannerHome> {
   DateTime _selectedDate = dateOnly(DateTime.now());
   PlannerTab _tab = PlannerTab.plan;
   List<StudyTask> _tasks = [];
-  Map<String, int> _focusSeconds = {};
+  Map<String, Map<String, int>> _categoryFocus = {};
+  Map<String, int> get _focusSeconds =>
+      _categoryFocus.map((day, categories) => MapEntry(day,
+          categories.values.fold<int>(0, (sum, seconds) => sum + seconds)));
+  String _focusCategory = '일반';
+  String? _focusTaskId;
   bool _loading = true;
+  bool _showTrash = false;
+  Timer? _trashCleanup;
+  Timer? _deleteNoticeTimer;
 
   int _sessionMinutes = 30;
   int get _sessionSeconds => _sessionMinutes * 60;
@@ -70,16 +80,23 @@ class _PlannerHomeState extends State<PlannerHome> {
   void initState() {
     super.initState();
     _load();
+    _trashCleanup = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_tasks.any((task) => task.isExpired(DateTime.now()))) {
+        setState(
+            () => _tasks.removeWhere((task) => task.isExpired(DateTime.now())));
+        unawaited(_saveTasks());
+      }
+    });
   }
 
   Future<void> _load() async {
     try {
       final tasks = await _repository.loadTasks();
-      final focusSeconds = await _repository.loadFocusSeconds();
+      final categoryFocus = await _repository.loadCategoryFocus();
       if (!mounted) return;
       setState(() {
         _tasks = tasks;
-        _focusSeconds = focusSeconds;
+        _categoryFocus = categoryFocus;
         _loading = false;
       });
     } catch (_) {
@@ -94,16 +111,20 @@ class _PlannerHomeState extends State<PlannerHome> {
   @override
   void dispose() {
     _ticker?.cancel();
+    _trashCleanup?.cancel();
+    _deleteNoticeTimer?.cancel();
     _recordProgress(notify: false);
     if (_unsavedSeconds > 0) {
-      unawaited(_repository.saveFocusSeconds(_focusSeconds));
+      unawaited(_repository.saveCategoryFocus(_categoryFocus));
     }
     super.dispose();
   }
 
   List<StudyTask> get _dayTasks {
-    final items =
-        _tasks.where((task) => sameDay(task.date, _selectedDate)).toList();
+    final items = _tasks
+        .where((task) =>
+            task.deletedAt == null && sameDay(task.date, _selectedDate))
+        .toList();
     items.sort((a, b) {
       if (a.isDone != b.isDone) return a.isDone ? 1 : -1;
       return a.id.compareTo(b.id);
@@ -147,26 +168,59 @@ class _PlannerHomeState extends State<PlannerHome> {
   void _deleteTask(StudyTask task) {
     final index = _tasks.indexWhere((item) => item.id == task.id);
     if (index < 0) return;
-    setState(
-        () => _tasks = _tasks.where((item) => item.id != task.id).toList());
+    setState(() => _tasks[index] = task.copyWith(deletedAt: DateTime.now()));
     unawaited(_saveTasks());
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(
+    final notice = ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text('할 일을 삭제했어요.'),
+        duration: const Duration(seconds: 8),
+        content: const Text('계획을 휴지통으로 이동했어요.'),
         action: SnackBarAction(
           label: '실행 취소',
           onPressed: () {
-            setState(() {
-              final restored = List<StudyTask>.of(_tasks);
-              restored.insert(math.min(index, restored.length), task);
-              _tasks = restored;
-            });
-            unawaited(_saveTasks());
+            _restoreTask(task.id);
           },
         ),
       ),
     );
+    _deleteNoticeTimer?.cancel();
+    _deleteNoticeTimer =
+        Timer(const Duration(seconds: 8), () => notice.close());
+  }
+
+  void _restoreTask(String id) {
+    setState(() {
+      _tasks = _tasks
+          .map((task) => task.id == id && !task.isExpired(DateTime.now())
+              ? task.copyWith(restore: true)
+              : task)
+          .toList();
+    });
+    unawaited(_saveTasks());
+  }
+
+  Widget _buildTrash() {
+    final items = _tasks.where((task) => task.deletedAt != null).toList()
+      ..sort((a, b) => b.deletedAt!.compareTo(a.deletedAt!));
+    return ListView(padding: const EdgeInsets.all(20), children: [
+      Text('휴지통', style: Theme.of(context).textTheme.headlineMedium),
+      const SizedBox(height: 8),
+      const Text('삭제한 계획은 30일 동안 보관되며, 이후 자동 삭제됩니다.'),
+      const SizedBox(height: 20),
+      if (items.isEmpty) const Center(child: Text('휴지통이 비어 있어요')),
+      ...items.map((task) {
+        final expires = task.deletedAt!.add(const Duration(days: 30));
+        return Card(
+            child: ListTile(
+          title: Text(task.title),
+          subtitle: Text(
+              '${task.date.month}월 ${task.date.day}일 · ${task.subject}\n${expires.month}월 ${expires.day}일 자동 삭제'),
+          isThreeLine: true,
+          trailing: TextButton(
+              onPressed: () => _restoreTask(task.id), child: const Text('복원')),
+        ));
+      }),
+    ]);
   }
 
   Future<void> _pickDate() async {
@@ -197,7 +251,7 @@ class _PlannerHomeState extends State<PlannerHome> {
       return;
     }
     setState(() {
-      _runStartedAt = DateTime.now();
+      _runStartedAt = widget.now();
       _runStartSeconds = _remainingSeconds;
       _recordedRunSeconds = 0;
       _timerEnd = _runStartedAt!.add(Duration(seconds: _remainingSeconds));
@@ -209,14 +263,18 @@ class _PlannerHomeState extends State<PlannerHome> {
     final startedAt = _runStartedAt;
     if (startedAt == null) return;
     final elapsed = math.min(_runStartSeconds,
-        math.max(0, DateTime.now().difference(startedAt).inSeconds));
+        math.max(0, widget.now().difference(startedAt).inSeconds));
     final newSeconds = elapsed - _recordedRunSeconds;
     if (newSeconds > 0) {
       final key = dateKey(DateTime.now());
       void update() {
-        _focusSeconds = {
-          ..._focusSeconds,
-          key: (_focusSeconds[key] ?? 0) + newSeconds,
+        final categories = _categoryFocus[key] ?? {};
+        _categoryFocus = {
+          ..._categoryFocus,
+          key: {
+            ...categories,
+            _focusCategory: (categories[_focusCategory] ?? 0) + newSeconds,
+          },
         };
         _recordedRunSeconds = elapsed;
         _unsavedSeconds += newSeconds;
@@ -236,7 +294,7 @@ class _PlannerHomeState extends State<PlannerHome> {
 
   void _saveFocus() {
     _unsavedSeconds = 0;
-    unawaited(_repository.saveFocusSeconds(_focusSeconds));
+    unawaited(_repository.saveCategoryFocus(_categoryFocus));
   }
 
   void _tick() {
@@ -252,7 +310,15 @@ class _PlannerHomeState extends State<PlannerHome> {
       _remainingSeconds = _sessionSeconds;
       _timerEnd = null;
       _runStartedAt = null;
+      _tasks = _tasks
+          .map((task) => task.id == _focusTaskId && task.deletedAt == null
+              ? task.copyWith(isDone: true)
+              : task)
+          .toList();
     });
+    if (_focusTaskId != null) {
+      unawaited(_saveTasks());
+    }
     _saveFocus();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('집중 ${_duration(_sessionMinutes)} 완료! 잠깐 쉬어가세요.')),
@@ -273,14 +339,22 @@ class _PlannerHomeState extends State<PlannerHome> {
   }
 
   Future<void> _setFocusDuration() async {
-    final value = await showDialog<int>(
+    final value = await showDialog<FocusSettings>(
       context: context,
-      builder: (_) => FocusDurationDialog(initialMinutes: _sessionMinutes),
+      builder: (_) => FocusDurationDialog(
+          initialMinutes: _sessionMinutes,
+          initialCategory: _focusCategory,
+          plans: _tasks
+              .where((task) => task.deletedAt == null && !task.isDone)
+              .toList(),
+          initialTaskId: _focusTaskId),
     );
     if (value != null && mounted) {
       setState(() {
-        _sessionMinutes = value;
-        _remainingSeconds = value * 60;
+        _sessionMinutes = value.minutes;
+        _remainingSeconds = value.minutes * 60;
+        _focusCategory = value.category;
+        _focusTaskId = value.taskId;
       });
     }
   }
@@ -294,6 +368,14 @@ class _PlannerHomeState extends State<PlannerHome> {
         actions: [
           if (_tab == PlannerTab.plan)
             IconButton(
+                tooltip: _showTrash ? '계획으로 돌아가기' : '휴지통',
+                onPressed: _loading
+                    ? null
+                    : () => setState(() => _showTrash = !_showTrash),
+                icon:
+                    Icon(_showTrash ? Icons.arrow_back : Icons.delete_outline)),
+          if (_tab == PlannerTab.plan)
+            IconButton(
               tooltip: '날짜 선택',
               onPressed: _pickDate,
               icon: const Icon(Icons.calendar_month_outlined),
@@ -305,12 +387,12 @@ class _PlannerHomeState extends State<PlannerHome> {
           ? const Center(child: CircularProgressIndicator())
           : SafeArea(
               child: switch (_tab) {
-                PlannerTab.plan => _buildPlan(),
+                PlannerTab.plan => _showTrash ? _buildTrash() : _buildPlan(),
                 PlannerTab.focus => _buildFocus(),
                 PlannerTab.stats => _buildStats(),
               },
             ),
-      floatingActionButton: !_loading && _tab == PlannerTab.plan
+      floatingActionButton: !_loading && _tab == PlannerTab.plan && !_showTrash
           ? FloatingActionButton.extended(
               onPressed: _addTask,
               icon: const Icon(Icons.add),
@@ -324,7 +406,8 @@ class _PlannerHomeState extends State<PlannerHome> {
         destinations: const [
           NavigationDestination(
               icon: Icon(Icons.checklist_rounded), label: '계획'),
-          NavigationDestination(icon: Icon(Icons.timer_outlined), label: '집중 타이머'),
+          NavigationDestination(
+              icon: Icon(Icons.timer_outlined), label: '집중 타이머'),
           NavigationDestination(
               icon: Icon(Icons.bar_chart_rounded), label: '기록'),
         ],
@@ -516,6 +599,10 @@ class _PlannerHomeState extends State<PlannerHome> {
     final minutes = ((_remainingSeconds ~/ 60) % 60).toString().padLeft(2, '0');
     final seconds = (_remainingSeconds % 60).toString().padLeft(2, '0');
     final todaySeconds = _focusSeconds[dateKey(DateTime.now())] ?? 0;
+    final categories = (_categoryFocus[dateKey(DateTime.now())] ?? {})
+        .entries
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
       children: [
@@ -551,9 +638,10 @@ class _PlannerHomeState extends State<PlannerHome> {
                 Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Text('FOCUS',
-                        style:
-                            TextStyle(letterSpacing: 3, color: Colors.black45)),
+                    Text(_focusCategory,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.black45)),
                     const SizedBox(height: 8),
                     Text('$hours:$minutes:$seconds',
                         style: const TextStyle(
@@ -589,6 +677,12 @@ class _PlannerHomeState extends State<PlannerHome> {
                 style: const TextStyle(fontWeight: FontWeight.w800)),
           ),
         ),
+        ...categories.map((entry) => Card(
+              child: ListTile(
+                title: Text(entry.key),
+                trailing: Text(_durationSeconds(entry.value)),
+              ),
+            )),
       ],
     );
   }
@@ -597,7 +691,9 @@ class _PlannerHomeState extends State<PlannerHome> {
     final days =
         List.generate(7, (index) => _today.subtract(Duration(days: 6 - index)));
     final weeklyTasks = _tasks
-        .where((task) => days.any((day) => sameDay(task.date, day)))
+        .where((task) =>
+            task.deletedAt == null &&
+            days.any((day) => sameDay(task.date, day)))
         .toList();
     final completed = weeklyTasks.where((task) => task.isDone).length;
     final weeklyFocus = days.fold<int>(
@@ -617,9 +713,6 @@ class _PlannerHomeState extends State<PlannerHome> {
                 .textTheme
                 .headlineMedium
                 ?.copyWith(fontWeight: FontWeight.w800)),
-        const SizedBox(height: 8),
-        const Text('최근 7일의 꾸준함을 확인해 보세요.',
-            style: TextStyle(color: Colors.black54)),
         const SizedBox(height: 24),
         Row(
           children: [
@@ -643,36 +736,104 @@ class _PlannerHomeState extends State<PlannerHome> {
                     style:
                         TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
                 const SizedBox(height: 24),
-                SizedBox(
-                  height: 180,
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
                   child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: days.map((day) {
-                      final value = _focusSeconds[dateKey(day)] ?? 0;
-                      return Expanded(
+                      final entries = (_categoryFocus[dateKey(day)] ??
+                              <String, int>{})
+                          .entries
+                          .toList()
+                        ..sort((a, b) => a.key.compareTo(b.key));
+                      final total = _focusSeconds[dateKey(day)] ?? 0;
+                      return SizedBox(
+                        key: ValueKey('focus-day-${dateKey(day)}'),
+                        width: 110,
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 5),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              Text(value == 0 ? '' : _durationSeconds(value),
-                                  style: const TextStyle(fontSize: 11)),
-                              const SizedBox(height: 5),
-                              Container(
-                                height: math.max(5.0, 125.0 * value / maxFocus),
-                                decoration: BoxDecoration(
-                                  color: sameDay(day, _today)
-                                      ? const Color(0xFF6558D3)
-                                      : const Color(0xFFB8AFF2),
-                                  borderRadius: BorderRadius.circular(7),
-                                ),
-                              ),
-                              const SizedBox(height: 9),
-                              Text(weekdays[day.weekday - 1],
-                                  style:
-                                      const TextStyle(color: Colors.black54)),
-                            ],
-                          ),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Column(children: [
+                            SizedBox(
+                                height: 160,
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    Text(_durationSeconds(total),
+                                        style: const TextStyle(fontSize: 12)),
+                                    const SizedBox(height: 6),
+                                    if (total == 0)
+                                      Container(
+                                          height: 5,
+                                          width: 40,
+                                          color: const Color(0xFFEAE7FA))
+                                    else
+                                      ClipRRect(
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                          child: SizedBox(
+                                            width: 40,
+                                            height: 125 * total / maxFocus,
+                                            child: Column(
+                                                children: entries
+                                                    .where((entry) =>
+                                                        entry.value > 0)
+                                                    .map(
+                                                      (entry) => Expanded(
+                                                          flex: entry.value,
+                                                          child: Tooltip(
+                                                            message:
+                                                                '${entry.key} ${_durationSeconds(entry.value)}',
+                                                            child: Container(
+                                                                color: _categoryColor(
+                                                                    entry.key)),
+                                                          )),
+                                                    )
+                                                    .toList()),
+                                          )),
+                                  ],
+                                )),
+                            const SizedBox(height: 10),
+                            Text(weekdays[day.weekday - 1],
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w700)),
+                            Text('${day.month}/${day.day}',
+                                style: const TextStyle(
+                                    fontSize: 11, color: Colors.black54)),
+                            const SizedBox(height: 12),
+                            ...entries
+                                .where((entry) => entry.value > 0)
+                                .map((entry) => Padding(
+                                      padding:
+                                          const EdgeInsets.only(bottom: 10),
+                                      child: Column(children: [
+                                        Row(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: [
+                                              Container(
+                                                  width: 7,
+                                                  height: 7,
+                                                  decoration: BoxDecoration(
+                                                      color: _categoryColor(
+                                                          entry.key),
+                                                      shape: BoxShape.circle)),
+                                              const SizedBox(width: 4),
+                                              Flexible(
+                                                  child: Text(entry.key,
+                                                      style: TextStyle(
+                                                          color: _categoryColor(
+                                                              entry.key),
+                                                          fontWeight:
+                                                              FontWeight.w700),
+                                                      textAlign:
+                                                          TextAlign.center)),
+                                            ]),
+                                        Text(_durationSeconds(entry.value),
+                                            style:
+                                                const TextStyle(fontSize: 12)),
+                                      ]),
+                                    )),
+                          ]),
                         ),
                       );
                     }).toList(),
@@ -682,11 +843,16 @@ class _PlannerHomeState extends State<PlannerHome> {
             ),
           ),
         ),
-        const SizedBox(height: 12),
-        const Text('집중한 시간은 중간에 멈추거나 초기화해도 기록됩니다.',
-            style: TextStyle(color: Colors.black54, fontSize: 13)),
       ],
     );
+  }
+
+  Color _categoryColor(String name) {
+    var hash = 0;
+    for (final code in name.codeUnits) {
+      hash = (hash * 31 + code) & 0x7fffffff;
+    }
+    return HSLColor.fromAHSL(1, hash % 360.0, 0.62, 0.40).toColor();
   }
 
   Widget _statCard(String label, String value, IconData icon) => Card(
@@ -708,10 +874,25 @@ class _PlannerHomeState extends State<PlannerHome> {
       );
 }
 
+class FocusSettings {
+  const FocusSettings(this.minutes, this.category, [this.taskId]);
+  final int minutes;
+  final String category;
+  final String? taskId;
+}
+
 class FocusDurationDialog extends StatefulWidget {
-  const FocusDurationDialog({required this.initialMinutes, super.key});
+  const FocusDurationDialog(
+      {required this.initialMinutes,
+      this.initialCategory = '일반',
+      this.plans = const [],
+      this.initialTaskId,
+      super.key});
 
   final int initialMinutes;
+  final String initialCategory;
+  final List<StudyTask> plans;
+  final String? initialTaskId;
 
   @override
   State<FocusDurationDialog> createState() => _FocusDurationDialogState();
@@ -721,18 +902,25 @@ class _FocusDurationDialogState extends State<FocusDurationDialog> {
   final _form = GlobalKey<FormState>();
   late final TextEditingController _hours;
   late final TextEditingController _minutes;
+  late final TextEditingController _category;
+  String? _taskId;
 
   @override
   void initState() {
     super.initState();
     _hours = TextEditingController(text: '${widget.initialMinutes ~/ 60}');
     _minutes = TextEditingController(text: '${widget.initialMinutes % 60}');
+    _category = TextEditingController(text: widget.initialCategory);
+    _taskId = widget.plans.any((task) => task.id == widget.initialTaskId)
+        ? widget.initialTaskId
+        : null;
   }
 
   @override
   void dispose() {
     _hours.dispose();
     _minutes.dispose();
+    _category.dispose();
     super.dispose();
   }
 
@@ -741,37 +929,75 @@ class _FocusDurationDialogState extends State<FocusDurationDialog> {
         title: const Text('집중 시간 설정'),
         content: Form(
           key: _form,
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Expanded(
-                child: TextFormField(
-              controller: _hours,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: '시간'),
-              validator: (text) {
-                final number = int.tryParse(text ?? '');
-                return number == null || number < 0 || number > 23
-                    ? '0~23 입력'
-                    : null;
-              },
-            )),
-            const SizedBox(width: 16),
-            Expanded(
-                child: TextFormField(
-              controller: _minutes,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: '분'),
-              validator: (text) {
-                final number = int.tryParse(text ?? '');
-                if (number == null || number < 0 || number > 59) {
-                  return '0~59 입력';
+          child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DropdownButtonFormField<String>(
+              initialValue: _taskId ?? '',
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: '연결할 계획'),
+              items: [
+                const DropdownMenuItem(value: '', child: Text('계획 없이 집중하기')),
+                ...widget.plans.map((task) => DropdownMenuItem(
+                    value: task.id,
+                    child: Text(
+                        '${task.date.month}/${task.date.day} · ${task.title}',
+                        overflow: TextOverflow.ellipsis))),
+              ],
+              onChanged: (id) {
+                setState(() => _taskId = id == '' ? null : id);
+                if (_taskId != null) {
+                  final task =
+                      widget.plans.firstWhere((task) => task.id == _taskId);
+                  _hours.text = '${task.minutes ~/ 60}';
+                  _minutes.text = '${task.minutes % 60}';
+                  _category.text = task.subject;
                 }
-                if ((int.tryParse(_hours.text) ?? 0) == 0 && number == 0) {
-                  return '1분 이상 입력';
-                }
-                return null;
               },
-            )),
-          ]),
+            ),
+            const SizedBox(height: 8),
+            const Text('계획을 연결하면 타이머 완료 시 자동으로 완료 표시됩니다.'),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _category,
+              maxLength: 30,
+              decoration: const InputDecoration(
+                  labelText: '종목', hintText: '예: 수학, 영어, 독서'),
+              validator: (value) =>
+                  value == null || value.trim().isEmpty ? '종목을 입력해 주세요.' : null,
+            ),
+            const SizedBox(height: 12),
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(
+                  child: TextFormField(
+                controller: _hours,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '시간'),
+                validator: (text) {
+                  final number = int.tryParse(text ?? '');
+                  return number == null || number < 0 || number > 23
+                      ? '0~23 입력'
+                      : null;
+                },
+              )),
+              const SizedBox(width: 16),
+              Expanded(
+                  child: TextFormField(
+                controller: _minutes,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '분'),
+                validator: (text) {
+                  final number = int.tryParse(text ?? '');
+                  if (number == null || number < 0 || number > 59) {
+                    return '0~59 입력';
+                  }
+                  if ((int.tryParse(_hours.text) ?? 0) == 0 && number == 0) {
+                    return '1분 이상 입력';
+                  }
+                  return null;
+                },
+              )),
+            ]),
+          ])),
         ),
         actions: [
           TextButton(
@@ -779,8 +1005,13 @@ class _FocusDurationDialogState extends State<FocusDurationDialog> {
           FilledButton(
               onPressed: () {
                 if (_form.currentState!.validate()) {
-                  Navigator.pop(context,
-                      int.parse(_hours.text) * 60 + int.parse(_minutes.text));
+                  Navigator.pop(
+                      context,
+                      FocusSettings(
+                          int.parse(_hours.text) * 60 +
+                              int.parse(_minutes.text),
+                          _category.text.trim(),
+                          _taskId));
                 }
               },
               child: const Text('설정')),
